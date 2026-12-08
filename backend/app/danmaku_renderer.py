@@ -157,6 +157,7 @@ class ScheduledDanmaku:
     pad_x: float = 0.0
     pad_y: float = 0.0
     sprite: Optional[skia.Image] = None
+    sprite_buf: Optional[np.ndarray] = None
 
 
 class DanmakuEngine:
@@ -223,14 +224,15 @@ class DanmakuEngine:
         img_w = max(8, int(math.ceil(sched.width)) + pad_x * 2)
         img_h = max(8, int(math.ceil(sched.height)) + pad_y * 2)
 
+        buf = np.zeros((img_h, img_w, 4), dtype=np.uint8)
         info = skia.ImageInfo.Make(
             img_w, img_h, skia.ColorType.kBGRA_8888_ColorType, skia.AlphaType.kPremul_AlphaType
         )
-        surface = skia.Surface.MakeRaster(info)
+        surface = skia.Surface.MakeRasterDirect(info, buf)
         canvas = surface.getCanvas()
-        canvas.clear(skia.ColorTRANSPARENT)
 
         opacity_alpha = max(10, min(255, int(round(self.style.opacity * 255))))
+        layer_alpha = 255 if not sched.is_card else opacity_alpha
 
         if sched.is_card:
             bg_hex = sched.item.bg_color or "#1E88E5"
@@ -255,8 +257,12 @@ class DanmakuEngine:
                 )
                 canvas.drawRRect(rr, border_paint)
             text_col = _parse_hex_color(fg_hex, min(255, max(card_alpha, 235)))
+            img_paint = skia.Paint(Alpha=min(255, max(card_alpha, 235)))
         else:
-            text_col = _parse_hex_color(sched.text_color, opacity_alpha)
+            # Draw fill/outlines/emotes at full group opacity=1.0 so black stroke behind glyphs
+            # does not darken white/colored fill alpha, then apply style.opacity uniformly below.
+            text_col = _parse_hex_color(sched.text_color, 255)
+            img_paint = skia.Paint(Alpha=255)
 
         cursor_x = float(pad_x)
         baseline_y = float(pad_y) + font_px * 0.90
@@ -283,7 +289,7 @@ class DanmakuEngine:
             )
             cursor_x += amt_w + font_px * 0.45
 
-        outline_alpha = int(round(opacity_alpha * self.style.outline_opacity))
+        outline_alpha = int(round(layer_alpha * self.style.outline_opacity))
         outline_paint = skia.Paint(
             Color=_parse_hex_color(self.style.outline_color, outline_alpha),
             Style=skia.Paint.kStroke_Style,
@@ -292,7 +298,7 @@ class DanmakuEngine:
             StrokeCap=skia.Paint.kRound_Cap,
             AntiAlias=True,
         )
-        outline2_alpha = int(round(opacity_alpha * self.style.outline2_opacity))
+        outline2_alpha = int(round(layer_alpha * self.style.outline2_opacity))
         outline2_paint = skia.Paint(
             Color=_parse_hex_color(self.style.outline2_color, outline2_alpha),
             Style=skia.Paint.kStroke_Style,
@@ -301,7 +307,7 @@ class DanmakuEngine:
             StrokeCap=skia.Paint.kRound_Cap,
             AntiAlias=True,
         )
-        shadow_alpha = int(round(opacity_alpha * self.style.shadow_opacity))
+        shadow_alpha = int(round(layer_alpha * self.style.shadow_opacity))
         shadow_paint = skia.Paint(
             Color=_parse_hex_color(self.style.shadow_color, shadow_alpha),
             AntiAlias=True,
@@ -314,7 +320,6 @@ class DanmakuEngine:
         shadow_dy = float(self.style.shadow_offset_y) * self.scale
 
         fill_paint = skia.Paint(Color=text_col, AntiAlias=True)
-        img_paint = skia.Paint(Alpha=opacity_alpha)
         sampling = skia.SamplingOptions(skia.FilterMode.kLinear, skia.MipmapMode.kNone)
 
         # Sticker image if present
@@ -365,7 +370,23 @@ class DanmakuEngine:
                 canvas.drawSimpleText(seg_txt, cursor_x, baseline_y, seg_font, fill_paint)
                 cursor_x += seg_font.measureText(seg_txt)
 
-        return surface.makeImageSnapshot()
+        # Convert premultiplied sprite RGB -> straight BGRA once per sprite so FFmpeg yuva420p
+        # overlay never darkens/double-multiplies semi-transparent white or colored text.
+        a = buf[:, :, 3]
+        mask = (a > 0) & (a < 255)
+        if np.any(mask):
+            am = a[mask].astype(np.uint16)[:, None]
+            buf[mask, :3] = np.minimum(
+                255, (buf[mask, :3].astype(np.uint16) * 255 + (am >> 1)) // am
+            ).astype(np.uint8)
+        if not sched.is_card:
+            opacity_scale = max(10 / 255.0, min(1.0, float(self.style.opacity)))
+            if opacity_scale < 0.999:
+                buf[:, :, 3] = np.round(a.astype(np.float32) * opacity_scale).astype(np.uint8)
+
+        sched.sprite_buf = buf
+        pm = skia.Pixmap(info, memoryview(buf), img_w * 4)
+        return skia.Image.MakeFromRaster(pm)
 
     def schedule_comments(self, items: list[ParsedChatItem]) -> list[ScheduledDanmaku]:
         usable_h = self.height * self.style.display_area_ratio
@@ -628,11 +649,13 @@ def burn_danmaku_with_ffmpeg(
         raise RuntimeError("FFmpegが見つかりません。設定画面からFFmpegをインストールしてください。")
 
     width, height, fps, duration = get_video_metadata(source_video)
+    orig_fps = fps
     if clip_duration_sec is not None and clip_duration_sec > 0:
         duration = clip_duration_sec
     elif clip_offset_sec > 0 and duration > clip_offset_sec:
         duration = duration - clip_offset_sec
-    if encode.max_fps > 0 and fps > encode.max_fps:
+    fps_capped = encode.max_fps > 0 and fps > encode.max_fps
+    if fps_capped:
         fps = float(encode.max_fps)
 
     engine = DanmakuEngine(width, height, style)
@@ -642,7 +665,9 @@ def burn_danmaku_with_ffmpeg(
     enc_args = resolve_ffmpeg_video_args(
         encode.codec, encode.hw_encoder, encode.quality_cq, encode.preset_speed, probe
     )
-    hw_dec_args = resolve_hw_decode_args(encode.hw_encoder, probe)
+    # Multi-threaded CPU decode + planar yuva420p overlay reaches >100 fps on NVENC
+    # without the DXVA GPU->RAM stall of `-hwaccel auto` or NVDEC 1088px height misalignment.
+    hw_dec_args: list[str] = []
 
     src_audio_codec = get_audio_codec(source_video)
     can_copy_audio = (encode.container == "mkv" or src_audio_codec == "aac") and clip_offset_sec <= 0.05
@@ -656,6 +681,7 @@ def burn_danmaku_with_ffmpeg(
         clip_in_args += ["-t", f"{clip_duration_sec:.3f}"]
 
     even_pad = ",pad=ceil(iw/2)*2:ceil(ih/2)*2" if (width % 2 != 0 or height % 2 != 0) else ""
+    fps_prefix = f"fps={fps:.6f}," if fps_capped or orig_fps <= 0 else ""
 
     def _run_pass(in_hw_args: list[str]) -> tuple[int, str]:
         cmd = [
@@ -666,6 +692,8 @@ def burn_danmaku_with_ffmpeg(
             "error",
             "-threads",
             "0",
+            "-filter_complex_threads",
+            "4",
             "-progress",
             "pipe:1",
             *in_hw_args,
@@ -683,7 +711,7 @@ def burn_danmaku_with_ffmpeg(
             "-i",
             "pipe:0",
             "-filter_complex",
-            f"[0:v]fps={fps:.6f},format=yuv420p[bg];[1:v]format=bgra[ov];[bg][ov]overlay=0:0:shortest=1:alpha=premultiplied{even_pad}[v]",
+            f"[0:v]{fps_prefix}format=yuv420p[bg];[1:v]format=yuva420p[ov];[bg][ov]overlay=0:0:shortest=1:format=yuv420{even_pad}[v]",
             "-map",
             "[v]",
             "-map",
@@ -744,30 +772,44 @@ def burn_danmaku_with_ffmpeg(
         prog_thread.start()
         err_thread.start()
 
-        # Prepare frame buffer backed by numpy + Skia surface, plus async pipe writer
-        frame_buf = np.zeros((height, width, 4), dtype=np.uint8)
-        empty_bytes = bytes(height * width * 4)
+        # 3-buffer zero-copy pipe pool with dirty-y-band clearing (eliminates per-frame 8.3MB copies/clears)
+        pool_size = 3
+        frame_bufs = [np.zeros((height, width, 4), dtype=np.uint8) for _ in range(pool_size)]
+        dirty_spans = [(0, 0) for _ in range(pool_size)]
+        empty_mv = memoryview(np.zeros((height, width, 4), dtype=np.uint8))
         img_info = skia.ImageInfo.Make(
             width, height, skia.ColorType.kBGRA_8888_ColorType, skia.AlphaType.kPremul_AlphaType
         )
-        surface = skia.Surface.MakeRasterDirect(img_info, frame_buf)
-        canvas = surface.getCanvas()
+        surfaces = [skia.Surface.MakeRasterDirect(img_info, b) for b in frame_bufs]
+        canvases = [s.getCanvas() for s in surfaces]
         blit_paint = skia.Paint()
         blit_sampling = skia.SamplingOptions()
 
-        write_q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=4)
+        write_q: queue.Queue[Optional[tuple[int, memoryview]]] = queue.Queue(maxsize=2)
+        free_q: queue.Queue[int] = queue.Queue()
+        for idx in range(pool_size):
+            free_q.put(idx)
+        write_stop = threading.Event()
         write_err: list[BaseException] = []
 
         def pipe_writer() -> None:
             assert proc.stdin is not None
             try:
                 while True:
-                    chunk = write_q.get()
-                    if chunk is None:
+                    item = write_q.get()
+                    if item is None:
                         break
-                    proc.stdin.write(chunk)
+                    bi, mv = item
+                    proc.stdin.write(mv)
+                    if bi >= 0:
+                        free_q.put(bi)
             except BaseException as exc:
                 write_err.append(exc)
+                write_stop.set()
+                try:
+                    free_q.put_nowait(0)
+                except Exception:
+                    pass
             finally:
                 try:
                     proc.stdin.close()
@@ -790,8 +832,8 @@ def burn_danmaku_with_ffmpeg(
                     except Exception:
                         pass
                     raise RuntimeError("ジョブがキャンセルされました")
-                if write_err:
-                    err0 = write_err[0]
+                if write_stop.is_set() or write_err:
+                    err0 = write_err[0] if write_err else BrokenPipeError("Pipe closed")
                     if isinstance(err0, (BrokenPipeError, OSError)):
                         break
                     raise err0
@@ -813,12 +855,34 @@ def burn_danmaku_with_ffmpeg(
                         still_active.append(s)
                     else:
                         s.sprite = None
+                        s.sprite_buf = None
                 active = still_active
 
                 if not active:
-                    write_q.put(empty_bytes)
+                    while not write_stop.is_set():
+                        try:
+                            write_q.put((-1, empty_mv), timeout=0.2)
+                            break
+                        except queue.Full:
+                            if cancel_event and cancel_event.is_set():
+                                break
                 else:
-                    canvas.clear(skia.ColorTRANSPARENT)
+                    bi = None
+                    while not write_stop.is_set():
+                        try:
+                            bi = free_q.get(timeout=0.2)
+                            break
+                        except queue.Empty:
+                            if cancel_event and cancel_event.is_set():
+                                break
+                    if bi is None or write_stop.is_set():
+                        break
+                    py0, py1 = dirty_spans[bi]
+                    if py1 > py0:
+                        frame_bufs[bi][py0:py1].fill(0)
+                    min_y = height
+                    max_y = 0
+                    canvas = canvases[bi]
                     for s in active:
                         if s.sprite is None:
                             continue
@@ -826,6 +890,12 @@ def burn_danmaku_with_ffmpeg(
                             x = width - s.velocity * (t - s.t_start)
                         else:
                             x = (width - s.sprite.width()) * 0.5 + s.pad_x
+                        top = max(0, int(s.y - s.pad_y) - 1)
+                        bot = min(height, int(s.y - s.pad_y + s.sprite.height()) + 2)
+                        if top < min_y:
+                            min_y = top
+                        if bot > max_y:
+                            max_y = bot
                         canvas.drawImage(
                             s.sprite,
                             float(x) - s.pad_x,
@@ -833,7 +903,14 @@ def burn_danmaku_with_ffmpeg(
                             blit_sampling,
                             blit_paint,
                         )
-                    write_q.put(frame_buf.tobytes())
+                    dirty_spans[bi] = (min_y, max_y) if max_y > min_y else (0, 0)
+                    while not write_stop.is_set():
+                        try:
+                            write_q.put((bi, memoryview(frame_bufs[bi])), timeout=0.2)
+                            break
+                        except queue.Full:
+                            if cancel_event and cancel_event.is_set():
+                                break
 
                 if progress_cb and (frame_idx % max(1, int(fps // 2)) == 0 or frame_idx == total_frames - 1):
                     pct = min(0.99, (frame_idx + 1) / total_frames)
@@ -846,7 +923,8 @@ def burn_danmaku_with_ffmpeg(
                         eta,
                     )
 
-            write_q.put(None)
+            if not write_stop.is_set():
+                write_q.put(None)
             writer_thread.join(timeout=30.0)
             if write_err and not isinstance(write_err[0], (BrokenPipeError, OSError)):
                 raise write_err[0]

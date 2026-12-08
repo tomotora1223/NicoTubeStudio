@@ -402,11 +402,19 @@ def get_video_stream_start_time(video_path: str) -> Optional[float]:
         return None
 
 
-def resolve_hw_decode_args(hw_encoder: str, probe: EncoderProbeResult) -> list[str]:
-    """Enable FFmpeg GPU hardware decode when encoding on GPU."""
+def resolve_hw_decode_args(
+    hw_encoder: str,
+    probe: EncoderProbeResult,
+    cuda_resident: bool = False,
+) -> list[str]:
+    """Use zero-copy CUDA decode only when the entire filter/encode chain stays on GPU.
+
+    Plain `-hwaccel auto` forces DXVA GPU->RAM readback and slows NVENC transcoding by >2x
+    compared to multi-threaded CPU decode.
+    """
     chosen = probe.recommended_hw if hw_encoder == "auto" else hw_encoder
-    if chosen in ("nvenc", "qsv", "amf") and chosen in probe.available_hw:
-        return ["-hwaccel", "auto"]
+    if cuda_resident and chosen == "nvenc" and "nvenc" in probe.available_hw:
+        return ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
     return []
 
 

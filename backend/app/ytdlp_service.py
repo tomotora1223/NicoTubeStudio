@@ -1372,13 +1372,13 @@ def transcode_video_only(
 
     src_w, src_h, fps, meta_dur = get_video_metadata(source_video)
     target_dur = clip_duration_sec if (clip_duration_sec and clip_duration_sec > 0) else max(0.5, meta_dur - clip_offset_sec)
-    if encode.max_fps > 0 and fps > encode.max_fps:
+    fps_capped = encode.max_fps > 0 and fps > encode.max_fps
+    if fps_capped:
         fps = float(encode.max_fps)
 
     enc_args = resolve_ffmpeg_video_args(
         encode.codec, encode.hw_encoder, encode.quality_cq, encode.preset_speed, probe
     )
-    hw_dec_args = resolve_hw_decode_args(encode.hw_encoder, probe)
     clip_in_args: list[str] = []
     if clip_offset_sec > 0:
         clip_in_args += ["-ss", f"{clip_offset_sec:.3f}"]
@@ -1386,21 +1386,36 @@ def transcode_video_only(
         clip_in_args += ["-t", f"{clip_duration_sec:.3f}"]
 
     vf_parts: list[str] = []
-    if encode.max_fps > 0:
+    if fps_capped:
         vf_parts.append(f"fps={encode.max_fps}")
     if src_w % 2 != 0 or src_h % 2 != 0:
         vf_parts.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
     vf_args = ["-vf", ",".join(vf_parts)] if vf_parts else []
+    hw_dec_args = resolve_hw_decode_args(encode.hw_encoder, probe, cuda_resident=not vf_parts)
     can_copy_audio = (encode.container == "mkv" or src_acodec == "aac") and clip_offset_sec <= 0.05
     audio_args = ["-c:a", "copy"] if can_copy_audio else ["-c:a", "aac", "-b:a", "192k"]
 
+    def _strip_cpu_pix_fmt(args: list[str]) -> list[str]:
+        out: list[str] = []
+        skip_next = False
+        for a in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if a == "-pix_fmt":
+                skip_next = True
+                continue
+            out.append(a)
+        return out
+
     def _run_transcode(in_hw_args: list[str]) -> tuple[int, str]:
+        pass_enc_args = _strip_cpu_pix_fmt(enc_args) if in_hw_args else enc_args
         cmd = [
             ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
             "-threads", "0", "-stats_period", "0.5", "-progress", "pipe:1",
             *in_hw_args,
             *clip_in_args,
-            "-i", source_video, *vf_args, *enc_args, *audio_args, *container_args, output_video,
+            "-i", source_video, *vf_args, *pass_enc_args, *audio_args, *container_args, output_video,
         ]
 
         proc = subprocess.Popen(
