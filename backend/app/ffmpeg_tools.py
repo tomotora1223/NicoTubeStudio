@@ -99,7 +99,11 @@ def _test_encoder(ffmpeg_path: str, encoder: str) -> bool:
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=256x256:r=30:d=0.1",
+            "color=c=black:s=640x360:r=30:d=0.2",
+            "-pix_fmt",
+            "yuv420p",
+            "-frames:v",
+            "1",
             "-c:v",
             encoder,
             "-f",
@@ -109,7 +113,7 @@ def _test_encoder(ffmpeg_path: str, encoder: str) -> bool:
         res = subprocess.run(
             cmd,
             capture_output=True,
-            timeout=8,
+            timeout=12,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return res.returncode == 0
@@ -459,24 +463,42 @@ def resolve_ffmpeg_video_args(
     if chosen_hw == "auto":
         chosen_hw = probe.recommended_hw
 
-    avail = probe.encoders_by_codec.get(codec, [])
-
-    def pick(prefix_map: dict[str, str], fallback: str) -> str:
+    def _pick_for_codec(target_codec: str) -> Optional[str]:
+        c_avail = probe.encoders_by_codec.get(target_codec, [])
+        if not c_avail:
+            return None
+        if target_codec == "h264":
+            prefix_map = {"nvenc": "h264_nvenc", "qsv": "h264_qsv", "amf": "h264_amf"}
+            sw_fb = "libx264"
+        elif target_codec == "h265":
+            prefix_map = {"nvenc": "hevc_nvenc", "qsv": "hevc_qsv", "amf": "hevc_amf"}
+            sw_fb = "libx265"
+        else:
+            prefix_map = {"nvenc": "av1_nvenc", "qsv": "av1_qsv", "amf": "av1_amf"}
+            sw_fb = "libsvtav1"
         if chosen_hw == "cpu":
-            return fallback
+            if sw_fb in c_avail:
+                return sw_fb
+            return next((cand for cand in c_avail if cand.startswith("lib")), None)
         target = prefix_map.get(chosen_hw)
-        if target and target in avail:
+        if target and target in c_avail:
             return target
-        for cand in avail:
-            return cand
-        return fallback
+        return c_avail[0]
 
-    if codec == "h264":
-        enc = pick({"nvenc": "h264_nvenc", "qsv": "h264_qsv", "amf": "h264_amf"}, "libx264")
-    elif codec == "h265":
-        enc = pick({"nvenc": "hevc_nvenc", "qsv": "hevc_qsv", "amf": "hevc_amf"}, "libx265")
-    else:
-        enc = pick({"nvenc": "av1_nvenc", "qsv": "av1_qsv", "amf": "av1_amf"}, "libsvtav1")
+    # Never fall back to an encoder absent from the active FFmpeg build (e.g. libsvtav1 on essentials).
+    fallback_chain = {
+        "av1": ("av1", "h265", "h264"),
+        "h265": ("h265", "h264"),
+        "h264": ("h264",),
+    }.get(codec, ("h264",))
+
+    enc: Optional[str] = None
+    for cand_codec in fallback_chain:
+        enc = _pick_for_codec(cand_codec)
+        if enc:
+            break
+    if not enc:
+        enc = "libx264"
 
     if "nvenc" in enc:
         p_map = {"fast": "p1", "medium": "p4", "slow": "p6"}

@@ -1317,8 +1317,22 @@ export function CaptureWorkspace({
                     }}
                   >
                     <option value="h264">H.264 (AVC · 互換性高)</option>
-                    <option value="h265">H.265 (HEVC · 高圧縮)</option>
-                    <option value="av1">AV1 (最新 · 対応GPUのみ)</option>
+                    <option
+                      value="h265"
+                      disabled={Boolean(encoders?.ffmpeg_found && !(encoders.encoders_by_codec?.h265?.length))}
+                    >
+                      {encoders?.ffmpeg_found && !(encoders.encoders_by_codec?.h265?.length)
+                        ? 'H.265 (この環境では利用不可)'
+                        : 'H.265 (HEVC · 高圧縮)'}
+                    </option>
+                    <option
+                      value="av1"
+                      disabled={Boolean(encoders?.ffmpeg_found && !(encoders.encoders_by_codec?.av1?.length))}
+                    >
+                      {encoders?.ffmpeg_found && !(encoders.encoders_by_codec?.av1?.length)
+                        ? 'AV1 (この環境では利用不可)'
+                        : 'AV1 (最新 · 対応GPUのみ)'}
+                    </option>
                   </select>
                 </div>
 
@@ -1349,6 +1363,24 @@ export function CaptureWorkspace({
                   </select>
                 </div>
               </div>
+
+              {encoders?.ffmpeg_found &&
+                encodeConfig.codec === 'av1' &&
+                !(encoders.encoders_by_codec?.av1?.length) && (
+                  <p className="text-[11px] leading-relaxed" style={{ color: '#F59E0B' }}>
+                    この環境の GPU / FFmpeg は AV1 エンコード非対応のため、出力時は自動で H.265 (HEVC) または H.264 を使用します。
+                  </p>
+                )}
+
+              {encoders?.ffmpeg_found &&
+                encodeConfig.codec === 'av1' &&
+                encodeConfig.hw_encoder === 'cpu' &&
+                Boolean(encoders.encoders_by_codec?.av1?.length) &&
+                !encoders.encoders_by_codec?.av1?.some((e) => e.startsWith('lib')) && (
+                  <p className="text-[11px] leading-relaxed" style={{ color: '#F59E0B' }}>
+                    同梱 FFmpeg にソフトウェア AV1 エンコーダが含まれていないため、CPU 指定時は自動で H.265 (libx265) を使用します。
+                  </p>
+                )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1.5">
